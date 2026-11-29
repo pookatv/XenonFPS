@@ -154,7 +154,7 @@ That is about 1.5 MB with the default settings, leaving support for other demand
 The patch lives in memory only. Nothing is written to storage, so a reboot starts clean. The overlay accepts any 32-bit tiled frame buffer from 640x480 to 1920x1080 with a width that is a multiple of 32, in either 8:8:8:8 or 2:10:10:10 format. The pixel layout is read from every frame, so colors are right in both.
 
 > [!WARNING]
-> This edits the GPU command ring. A bad packet can crash the GPU or hang the console. The one-dword `MEM_WRITE` packets used here are known to work; multi-dword `MEM_WRITE` packets did not on the console this was developed on, so don't try to merge writes into larger packets.
+> This edits the GPU command ring. A bad packet can crash the GPU or hang the console. The one-dword `MEM_WRITE` packets used here are known to work; multi-dword `MEM_WRITE` packets caused the console to crash.
 
 > [!WARNING]
 > Do not raise `DET_NOP_MAX` or pad a detailed stream with one long NOP packet. A single long NOP (thousands of dwords) froze the console the moment the panel was switched on. The command processor handles the short NOPs the ring already uses (up to 62 dwords), so every pad is split into packets of at most 60 dwords.
