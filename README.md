@@ -117,10 +117,10 @@ The overlay is drawn by the GPU, so its cost is almost entirely GPU time spent e
 
 Reference benchmark in a GPU-heavy title: one fixed scene, 40 seconds per run, one run per mode, and an OFF run (overlay hidden) as the baseline. Be sure to note the cost of the overlay itself when trying to track performance of a title.
 
-| | OFF | FPS only | Panel | Panel + graphs |
+| Stats | OFF | FPS only | Panel | Panel + graphs |
 |---|---|---|---|---|
-| Frame rate | 47.47 fps | 47.36 fps | 45.52 fps | 44.87 fps |
-| Frame time | 21.067 ms | 21.116 ms | 21.968 ms | 22.285 ms |
+| Avg Framerate | 47.47 fps | 47.36 fps | 45.52 fps | 44.87 fps |
+| Avg Frametime | 21.067 ms | 21.116 ms | 21.968 ms | 22.285 ms |
 | **Cost per frame** | | **+0.049 ms** (+0.23%) | **+0.901 ms** (+4.28%) | **+1.218 ms** (+5.78%) |
 | Run-to-run noise | | ±0.071 ms | ±0.039 ms | ±0.105 ms |
 | MEM_WRITE packets per frame | | 768 | 8,179 | 12,690 |
