@@ -66,8 +66,6 @@ How the numbers are measured:
   
 These are only read while a detailed mode is visible. In FPS-only mode nothing is sampled, saving console resources.
 
-The overlay accepts any 32-bit tiled frame buffer from 640x480 to 1920x1080 with a width that is a multiple of 32, in either 8:8:8:8 or 2:10:10:10 format. The pixel layout is read from every frame, so colors are right in both.
-
 ## Settings
 
 All settings are `#define`s at the top of `XenonFPS.cpp`. Change them and rebuild.
@@ -153,7 +151,7 @@ That is about 1.8 MB with the default settings. If the detailed memory cannot be
 5. In the detailed modes, a stream is split into fixed-size regions (static labels, one region per number field, three per graph). When the content changes, only the regions that changed are rewritten.
 6. The GPU also samples its own counters through the overlay stream, which is where the GPU usage on the panel comes from.
 
-The patch lives in memory only. Nothing is written to storage, so a reboot starts clean.
+The patch lives in memory only. Nothing is written to storage, so a reboot starts clean. The overlay accepts any 32-bit tiled frame buffer from 640x480 to 1920x1080 with a width that is a multiple of 32, in either 8:8:8:8 or 2:10:10:10 format. The pixel layout is read from every frame, so colors are right in both.
 
 > [!WARNING]
 > This edits the GPU command ring. A bad packet can crash the GPU or hang the console. The one-dword `MEM_WRITE` packets used here are known to work; multi-dword `MEM_WRITE` packets did not on the console this was developed on, so don't try to merge writes into larger packets.
