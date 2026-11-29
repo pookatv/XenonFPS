@@ -63,7 +63,7 @@ How the numbers are measured:
 - **GPU usage** comes from GPU performance counters that the GPU samples itself through packets in the overlay stream.
 - **CPU usage** comes from the kernel's per-thread idle counters. The layout is validated once and if it does not match, the CPU rows stay at 0.
 - **Temperatures** come from the SMC and are read once every 10 seconds (`DETAIL_TEMP_EVERY`).
-- **Sensors and statistics** are only read while a detailed mode is visible. In FPS mode, nothing is sampled.
+These are only read while a detailed mode is visible. In FPS-only mode nothing is sampled, saving console resources.
 
 The overlay accepts any 32-bit tiled frame buffer from 640x480 to 1920x1080 with a width that is a multiple of 32, in either 8:8:8:8 or 2:10:10:10 format. The pixel layout is read from every frame, so colors are right in both.
 
