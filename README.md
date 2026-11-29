@@ -176,8 +176,6 @@ If your XDK ships extra plain C headers in a separate folder, set `CRT_INC` to i
 
 The script compiles `XenonFPS.cpp`, links it, and builds the `.xex` with `imagexex` using the `XenonFPS.xex.xml` config (a DashLaunch sysdll plugin, base address `0x91D80000`). It also writes `build/XenonFPS.map`.
 
-It then checks the size of the `.data` section and fails the build if it is above `0x4000`. A larger `.data` caused boot red dots. The Worker's tables are allocated at run time instead of living in `.data` for this reason, so keep new globals small.
-
 ## Diagnostics
 
 The plugin keeps a diagnostics block in memory (`g_diag`). Search the console's memory for the magic `0xD1A60100` with `getmem` and read the values by index. The indices below are for `DIAG_ENABLED 1` builds.
