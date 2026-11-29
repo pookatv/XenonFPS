@@ -174,7 +174,7 @@ The script compiles `XenonFPS.cpp`, links it, and builds the `.xex` with `imagex
 
 ## Diagnostics
 
-The plugin keeps a diagnostics block in memory (`g_diag`). Search the console's memory for the magic `0xD1A60100` with `getmem` and read the values by index. The indices below are for `DIAG_ENABLED 1` builds.
+The plugin keeps a diagnostics block in memory (`g_diag`). Search the console's memory for the magic `0xD1A60100` with `getmem` and read the values by index. The indices below are for `DIAG_ENABLED 1` builds (not enabled on v2.00).
 
 | Index | Name | Meaning |
 |---|---|---|
