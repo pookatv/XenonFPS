@@ -20,7 +20,7 @@ plugin2 = Usb:\xbGuard.xex
 plugin3 = Usb:\XenonFPS.xex
 ```
 
-3. Run BadUpdate or BadAvatar as usual. The counter appears about 15 seconds after the plugin loads, in the top-left corner of the screen. Until then the plugin does nothing at all (no memory, no input polling, no hook), which gives the video system time to come up.
+3. Run BadUpdate or BadAvatar as usual. The counter appears about 15 seconds after the plugin loads, in the top-left corner of the screen. Until then the plugin does nothing at all which gives the system time to set up.
 
 > [!IMPORTANT]
 > The hook patches the first four instructions of `VdSwap` at `0x800C8B90` and refuses to install unless they match the kernel it was written against. On a different kernel it does nothing and sets `D_PATCH` to `0xBAD` (see Diagnostics). Tested on: 2.0.17559.0 (BadUpdate)
