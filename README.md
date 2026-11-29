@@ -139,7 +139,7 @@ Memory is allocated once, after `START_DELAY_MS`:
 
 | Memory | Size | What it holds |
 |---|---|---|
-| Write-combined GPU command memory | about 1.3 MB | The command streams the GPU reads (FPS and detailed, 6 slots each) and the GPU probe words |
+| Write-combined GPU command memory | about 1.4 MB | The command streams the GPU reads (FPS and detailed, 6 slots each) and the GPU probe words |
 | Cached CPU work memory | about 155 KB | The overlay images, write masks and worker tables |
 
 That is about 1.5 MB with the default settings, leaving support for other demanding plugins. If the detailed memory cannot be allocated, the plugin falls back to FPS mode only. If no memory can be allocated at all, it stays idle.
