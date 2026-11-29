@@ -36,7 +36,7 @@ Press the buttons together on any of the four controllers. Each combo acts once 
 | Right stick click + D-Pad Left | Move the overlay to the next corner (top left, top right, bottom left, bottom right) |
 | Right stick click + D-Pad Right | Next display mode (see below) |
 
-The buttons are `#define`s and can be changed (see Settings). Set `CONTROLLER_INPUT` to 0 and XInput is never called: the overlay then stays at its start-up corner, in FPS mode.
+The buttons are `#define`s and can be changed (see Settings). Set `CONTROLLER_INPUT` to 0 and XInput is never called; the overlay then stays at its start-up corner in FPS mode.
 
 ## Display modes
 
@@ -44,14 +44,14 @@ The buttons are `#define`s and can be changed (see Settings). Set `CONTROLLER_IN
 |---|---|
 | 0 | FPS counter only: a small box with the frame rate |
 | 1 | Detailed panel |
-| 2 | Detailed panel plus the FTIME and FPS graphs |
+| 2 | Detailed panel plus the frametime and FPS graphs |
 
 **Detailed panel rows:**
 
 - **GPU**: usage in %, and temperature
 - **CPU0 to CPU5**: usage per hardware thread in %
 - **CPU**: average usage in %, and temperature
-- **RAM**: used memory in MB
+- **RAM**: used shared memory in MB
 - **FPS, MIN, AVG, MAX, 1% Low**: statistics over the last 512 frames
 
 1% Low is the rate of the average of the worst 1% of frames, like RTSS. MIN and MAX are the lowest and highest FPS readouts over that window.
@@ -61,9 +61,9 @@ The buttons are `#define`s and can be changed (see Settings). Set `CONTROLLER_IN
 How the numbers are measured:
 
 - **GPU usage** comes from GPU performance counters that the GPU samples itself through packets in the overlay stream.
-- **CPU usage** comes from the kernel's per-thread idle counters. The layout is validated once, and if it does not match the CPU rows stay at 0.
-- **Temperatures** come from the SMC and are read once every 10 seconds (`DETAIL_TEMP_EVERY`). They are marked UNVERIFIED in the source, so compare them with a known-good tool before trusting them.
-- **Sensors and statistics** are only read while a detailed mode is visible. In FPS mode nothing is sampled.
+- **CPU usage** comes from the kernel's per-thread idle counters. The layout is validated once and if it does not match, the CPU rows stay at 0.
+- **Temperatures** come from the SMC and are read once every 10 seconds (`DETAIL_TEMP_EVERY`).
+- **Sensors and statistics** are only read while a detailed mode is visible. In FPS mode, nothing is sampled.
 
 The overlay accepts any 32-bit tiled frame buffer from 640x480 to 1920x1080 with a width that is a multiple of 32, in either 8:8:8:8 or 2:10:10:10 format. The pixel layout is read from every frame, so colors are right in both.
 
@@ -108,7 +108,7 @@ All settings are `#define`s at the top of `XenonFPS.cpp`. Change them and rebuil
 | `DETAIL_TEMP_EVERY` | `20` | SMC temperatures are read once per this many panel updates (0.5 s each) |
 | `GRAPH_FT_TOP_MS` | `50` | Top of the frame-time graph in ms (longer frames clip) |
 | `GRAPH_COL_TICKS` | `4987500` | Timebase ticks per graph column (100 ms) |
-| `DIAG_ENABLED` | `1` | 0 drops the hook's timing reads and counters. The numbers in Performance were measured with 1 |
+| `DIAG_ENABLED` | `0` | 0 drops the hook's timing reads and counters. The numbers in Performance were measured with 1 |
 
 The overlay is solid colors only: the GPU can overwrite pixels but cannot blend with what the game drew, so there is no real transparency.
 
@@ -116,7 +116,7 @@ The overlay is solid colors only: the GPU can overwrite pixels but cannot blend 
 
 The overlay is drawn by the GPU, so its cost is almost entirely GPU time spent executing the overlay's `MEM_WRITE` packets. The cost follows the packet count, at roughly 100 ns per packet (about 0.1 ms per 1000 packets).
 
-Reference benchmark: one fixed scene, 40 seconds per run, one run per mode, and an OFF run (overlay hidden) as the baseline.
+Reference benchmark in a GPU-heavy title: one fixed scene, 40 seconds per run, one run per mode, and an OFF run (overlay hidden) as the baseline. Be sure to note the cost of the overlay itself when trying to track performance of a title.
 
 | | OFF | FPS only | Panel | Panel + graphs |
 |---|---|---|---|---|
@@ -130,10 +130,7 @@ Reference benchmark: one fixed scene, 40 seconds per run, one run per mode, and 
 - **FPS mode:** the cost is inside the noise of the measurement. It is a few hundred packets per frame.
 - **Panel and graphs:** these draw many more pixels, so they cost a measurable 1 to 1.2 ms per frame. Graphs cost 1.35x the panel for 1.55x the packets.
 - **The game's CPU threads:** the hook adds about 6 µs per frame in total (about 2.7 µs before the real `VdSwap` and 3.3 µs after it), which is roughly 0.03% of a frame. On a normal frame it only rewrites a few ring dwords.
-- **The Worker thread:** it runs on its own hardware thread and uses at most about 0.5 ms of thread time per second in graphs mode (panel 0.22 ms, FPS 0.08 ms). Rebuilding a stream takes about 17 µs (FPS), 48 µs (panel) or 166 µs (graphs).
-- **Reliability:** in every run the overlay was drawn on 100% of frames, with zero gate rejects, ring mismatches, exceptions or frames without a ready stream.
-
-How to read these numbers: they come from one scene on one console, and that scene kept the GPU 99 to 100% busy, so every overlay packet added to a saturated GPU. A game with GPU headroom may hide part of the cost, but that has not been measured. The runs used a `DIAG_ENABLED 1` build, which adds a few timing reads per frame, so a `DIAG_ENABLED 0` build is at most marginally cheaper. If you need to lower the cost further, the only lever is writing fewer pixels: use FPS mode, turn off the FPS background (`BOX_BACKGROUND 0`), or trim `BG_MARGIN_X` / `BG_MARGIN_Y`.
+- **The Worker thread:** it runs on its own hardware thread and uses at most about 0.5 ms of thread time per second in graphs mode (panel 0.22 ms, FPS 0.08 ms). Rebuilding a stream takes about 17 µs (FPS), 48 µs (panel), or 166 µs (graphs).
 
 ## Memory
 
@@ -150,9 +147,9 @@ That is about 1.8 MB with the default settings. If the detailed memory cannot be
 
 1. A worker thread waits for `START_DELAY_MS`, allocates memory, then patches the first four instructions of `VdSwap` to jump to `HookVdSwap`.
 2. `HookVdSwap` counts frames, calls the real `VdSwap` through a trampoline, then edits the GPU ring buffer. It turns the start of the ring's NOP area into an `INDIRECT_BUFFER` packet that points at a command stream of `MEM_WRITE` packets. The GPU runs those writes in order with the game's own commands, and the overlay lands in the front buffer.
-3. Command streams are cached per front buffer (3 remembered) and image version, so on a normal frame the hook only rewrites a few ring dwords. The hook never builds a stream itself. If a stream is not ready the overlay skips that frame and the worker builds the stream within one poll.
+3. Command streams are cached per front buffer (3 remembered) and image version, so on a normal frame the hook only rewrites a few ring dwords. The hook never builds a stream itself. If a stream is not ready, the overlay skips that frame and the worker builds the stream within one poll.
 4. The worker measures FPS twice a second from the CPU timebase and builds the new image into the spare one of two images. It then prebuilds the streams for that image and flips the version number, so the hook never reads a half-built image.
-5. In the detailed modes a stream is split into fixed-size regions (static labels, one region per number field, three per graph). When the content changes, only the regions that changed are rewritten.
+5. In the detailed modes, a stream is split into fixed-size regions (static labels, one region per number field, three per graph). When the content changes, only the regions that changed are rewritten.
 6. The GPU also samples its own counters through the overlay stream, which is where the GPU usage on the panel comes from.
 
 The patch lives in memory only. Nothing is written to storage, so a reboot starts clean.
