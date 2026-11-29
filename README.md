@@ -2,6 +2,8 @@
 
 DashLaunch plugin for Xbox 360 that draws an FPS counter on top of any game as well as the dashboard. It can also show a detailed panel full of real-time performance metrics (both GPU and CPU load, their temperatures, shared RAM usage, frame rate statistics) and live frame-time and FPS graphs. It hooks the kernel's `VdSwap` call and has the GPU draw the overlay into the front buffer, so there is no extra work on the game's own render path.
 
+_Here are examples of all three display modes running on Forza Horizon (top left of screen):_
+
 ![FPS overlay](images/FPSOVERLAYMODE0.png)
 ![Detailed overlay](images/FPSOVERLAYMODE1.png)
 ![Graphs overlay](images/FPSOVERLAYMODE2.png)
