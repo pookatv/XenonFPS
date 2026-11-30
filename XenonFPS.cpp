@@ -6,7 +6,9 @@
 //     in VdSwap's 64-dword ring block into an INDIRECT_BUFFER to a stream of MEM_WRITE packets: the GPU writes
 //     the overlay into the front buffer after the game's own commands
 //  3. Streams are cached per (front buffer, display kind, image version parity); a normal frame rewrites only a
-//     few ring dwords
+//     few ring dwords. A detailed overlay is two INDIRECT_BUFFERs: a static stream (labels, borders; one per front
+//     buffer, shared by both parities) and a packed dynamic stream (numbers, plots; one per parity). Detailed
+//     memory is allocated per front buffer, the first time a detailed mode needs it
 //  4. The Worker measures FPS every 0.5 s, builds the new image into the spare of two, prebuilds its streams,
 //     then bumps the version, so the hook never reads a half built image
 //  5. Modes (MODE_BUTTONS): 0 = FPS only, 1 = detailed panel, 2 = panel + frame-time / frame-rate graphs
@@ -70,7 +72,7 @@
 #define WORKER_PRIORITY THREAD_PRIORITY_BELOW_NORMAL
 
 // ---- Diagnostics ----
-#define DIAG_ENABLED      0     // 0 = drop the hook's timing reads and counters (keep 1 in development builds)
+#define DIAG_ENABLED      1     // 0 = drop the hook's timing reads and counters (keep 1 in development builds)
 #define SLOW_US           50    // a hook pass longer than this counts as slow
 #define SLOW_TICKS        ((SLOW_US * 49875) / 1000)    // timebase ticks (49.875 MHz)
 
@@ -81,13 +83,17 @@
 #define MODE_MAX_H        1080
 
 // ---- Detailed panel (modes 1 and 2) ----
-#define DETAIL_OUTLINE_MAX  17000       // packets per detailed stream (was 19500, see MEMORY LIMIT in Worker()); mode 2 verified at 17000
-// DO NOT RAISE (and do not replace the NOP loop in FillDetailSlot with one long NOP): a single long NOP packet
-// (up to ~10,000 dwords) padding an unused tail of a detailed region froze the console the moment the mode
-// combo switched to the panel. The command processor handles the short NOPs the ring already uses (<= 62 dwords)
-// but not long ones, so every pad is split into packets of at most this size. Found by elimination: the old
-// stream format had only MEM_WRITE packets and never froze
-#define DET_NOP_MAX         60          // longest NOP packet inside a detailed stream, in dwords (the ring's NOP is at most 62)
+// A detailed overlay is two streams per front buffer. The STATIC stream (labels, titles, borders, the frame-time axis)
+// is shared by both image parities; its size is measured from the real layout at start-up (+ DET_STATIC_SLACK
+// packets). A DYNAMIC stream exists per parity (numbers, readouts, frame-rate axis, graph plots) and is packed with no
+// padding, so it needs only what its regions really use. DETAIL_DYN_MAX is its budget in packets: a region that does
+// not fit is left out of that image (plots first, see DET_RG_*) and counted in D_DYN_DROP. Tune it with D_DYN_PEAK
+// (highest dynamic packet count of any published image) and D_DYN_DROP (keep it 0)
+// There are no NOP packets inside detailed streams any more (one long NOP once froze the console)
+#define DETAIL_DYN_MAX      7500
+#define DET_STATIC_SLACK    128
+#define DRAIN_FRAMES        4       // before a live static stream is rewritten: wait this many VdSwap calls ...
+#define DRAIN_MAX_MS        250     // ... or this long, so the GPU has finished the frames queued with the old content
 #define DETAIL_TEMP_EVERY   20          // SMC temperatures are read once per this many panel updates (0.5 s each)
 #define DETAIL_GPU_COLOR    0x3CB44B    // GPU labels
 #define DETAIL_CPU_COLOR    0x2F9BE3    // CPU labels
@@ -99,7 +105,6 @@
 // ---- Graphs (mode 2) ----
 #define GRAPH_FT_TOP_MS     50          // top of the frame-time graph (longer frames clip); grid at 16.7 and 33.3 ms
 #define GRAPH_COL_TICKS     4987500     // timebase ticks per graph column (100 ms)
-#define GRAPH_PLOT_CAP_START 1500       // packets reserved per graph plot at first; it grows on demand up to the whole rectangle (0 = always the whole rectangle)
 #define GRAPH_LINE_COLOR    0x3CB44B
 #define GRAPH_GRID_COLOR    0x404040
 #define GRAPH_BORDER_COLOR  0x909090
@@ -160,16 +165,36 @@
 #define DET_IMG_DWORDS  (DET_TILES_W * DET_TILES_H * 1024)
 #define DET_MASK_DWORDS (DET_H * DET_TILES_W)               // one bit per pixel
 
-// A detailed stream is split into fixed-capacity regions: region 0 = all static content (labels, units, titles,
-// borders), then one per number field and three per graph (readout, axis labels, plot). A dynamic region's capacity
-// is its rectangle's area, so it cannot overflow, except a graph plot, which reserves only GRAPH_PLOT_CAP_START
-// packets at first: BuildDetailImage widens that reserve and lays the image out again if the plot ever needs more.
-// Static + dynamic is at most 22,648 packets: recheck on layout changes
-#define DET_MAX_WRITES  DETAIL_OUTLINE_MAX
+// A detailed image is split into regions: static content (labels, units, titles, borders, the frame-time axis) in one
+// region per 32 px band, then one dynamic region per number field and five for the graphs. The static bands go to the
+// static stream; the dynamic regions are packed back to back (in the order below, which is also the order they are
+// dropped in when DETAIL_DYN_MAX is exceeded: plots last) into a dynamic stream. A dynamic region's packet count is the
+// number of outline pixels in its rectangle, so nothing is padded
 #define DET_STATIC_RGNS DET_TILES_H                         // static content: one region per 32 px band
 #define DET_PANEL_RGNS  (DET_STATIC_RGNS + DET_ROWS)        // static bands + number fields
-#define DET_REGIONS     (DET_PANEL_RGNS + 2 * 3)            // + 2 graphs x (readout, axis, plot)
-#define DSLOT_BYTES     (((DET_MAX_WRITES * 3 * 4) + 127) & ~127)
+#define DET_RG_FT_READ  (DET_PANEL_RGNS + 0)                // frame-time readout
+#define DET_RG_FPS_READ (DET_PANEL_RGNS + 1)                // frame-rate readout
+#define DET_RG_FPS_AXIS (DET_PANEL_RGNS + 2)                // frame-rate axis labels (the frame-time axis never changes: static)
+#define DET_RG_FT_PLOT  (DET_PANEL_RGNS + 3)                // frame-time plot
+#define DET_RG_FPS_PLOT (DET_PANEL_RGNS + 4)                // frame-rate plot
+#define DET_REGIONS     (DET_PANEL_RGNS + 5)
+// WHY THE STREAM IS GROUPED IN SCAN ORDER: the hook appends the overlay's INDIRECT_BUFFERs after VdSwap's fence, so
+// on a GPU-bound frame the CP runs them right around vblank, while the display is already scanning out the new
+// front buffer from the top. The CP executes MEM_WRITE packets strictly in stream order (about 7,000 static plus
+// up to 8,000 dynamic), so a pixel written after scanout has passed its row only shows on the next refresh. With
+// all static packets first, the top row's numbers landed thousands of packets in and missed scanout: the top of
+// the overlay was cut off or flickered at the top corners (bottom corners are scanned later and were fine).
+// So the stream is queued as 3 groups of (static segment, dynamic segment) in top-to-bottom order, and every row
+// is finished before the display reaches it: group 0 = box rows 0..31, group 1 = rows 32..95, group 2 = the rest.
+// Each segment starts on a DET_SEG_ALIGN packet boundary (384 bytes), so every INDIRECT_BUFFER base stays
+// 128-byte aligned. Do not merge the segments back into one static + one dynamic stream
+#define DET_GROUPS      3
+#define DET_SEG_ALIGN   32
+#define DET_BAND_GROUP(b)  ((b) == 0 ? 0u : ((b) < 3 ? 1u : 2u))   // stream group of a 32 px box band
+#if DET_STATIC_RGNS < 4
+  #error The detailed box needs at least 4 tile rows for the 3 stream groups
+#endif
+#define DET_DYN_BYTES   (((DETAIL_DYN_MAX * 3 * 4) + 127) & ~127)
 #if DET_H + 32 * BOX_MARGIN_TILES > MODE_MIN_H
   #error The detailed panel plus BOX_MARGIN_TILES does not fit the smallest accepted frame height
 #endif
@@ -188,10 +213,12 @@
 // return, the hook skips frames without a ready stream (D_STREAM_MISS) and the overlay flickers
 #define FB_ENTRIES      3
 #define SLOT_COUNT      (FB_ENTRIES * 2)
-#define DET_SLOT_COUNT  SLOT_COUNT
+#define DET_SLOT_COUNT  SLOT_COUNT      // dynamic detailed streams: entry x parity (the static stream is per entry)
 
-// GPU memory for the detailed mode: its streams + 128 bytes for the GPU probe words
-#define DETAIL_MEM_BYTES    (DET_SLOT_COUNT * DSLOT_BYTES + 128)
+// GPU memory: the FPS streams + PROBE_BYTES of GPU probe words are one block allocated at start-up. A detailed entry
+// is a separate block, allocated the first time a detailed mode needs it (EnsureDetMem): [static stream][dynamic
+// stream, parity 0][dynamic stream, parity 1]. The static stream's size is measured at start-up (g_statBytes)
+#define PROBE_BYTES         128
 
 // Cached CPU memory, detailed part: 2 images, one pixel list per image, 3 masks per image
 #define DET_IMGS_BYTES      (2 * DET_IMG_DWORDS)      // 8-bit palette indexes, one byte per pixel (was 4: see MEMORY LIMIT in Worker())
@@ -321,6 +348,10 @@ enum {
     D_DET_CLAMP,                           // unused (stays 0): regions cannot exceed their capacity
     D_W_STALL_N, D_W_STALL_SUM,            // Worker timed sections over W_STALL_TICKS (preempted, kept out of the averages): count, ticks
     D_FILL_PKTS,                           // MEM_WRITE packets written by detailed fills
+    // Detailed stream split: static packets of the last built image, highest dynamic packet count of any published image
+    // (compare with DETAIL_DYN_MAX), regions left out for lack of budget (should stay 0), static stream rewrites, how many
+    // of them waited for the GPU, images never published because the static part did not fit, entries with memory
+    D_DET_STATIC, D_DYN_PEAK, D_DYN_DROP, D_STAT_FILL, D_STAT_WAIT, D_STAT_OVER, D_DET_ENTS,
     D_COUNT
 };
 #endif
@@ -416,7 +447,7 @@ __declspec(align(128)) static volatile DWORD g_tramp[32];
 static volatile DWORD g_cmdVa = 0;      // FPS-only streams, write combined
 
 // Stream cache: slot = ((detailed ? FB_ENTRIES : 0) + entry) * 2 + (version & 1); FPS-only slots come first
-//   entry[e]  a front buffer and its shape: geom = height | tiles across << 12 | endian << 20
+//   entry[e]  a front buffer and its shape: geom = height | tiles per memory row << 12 | endian << 20 | whole visible tiles << 22
 //   slot[s]   what the stream was written for: fb, key = boxOff | boxYo << 2 | endian (see BoxPos),
 //             key2 = boxOff1 (detailed: | tiles across), ver = image version of its data (0 = unusable),
 //             lay = pixel set of its headers
@@ -425,9 +456,9 @@ static volatile DWORD g_cmdVa = 0;      // FPS-only streams, write combined
 struct FbEntry { volatile DWORD fb; volatile DWORD geom; };
 struct SlotTag { volatile DWORD fb; volatile DWORD key; volatile DWORD key2; volatile DWORD ver; volatile DWORD lay; };
 
-// FastRec and GateRec are touched only by the hook, so they are not volatile (the compiler may merge accesses)
-// phys = the slot's stream physical address (fixed after start-up)
-struct FastRec { DWORD fb; DWORD ver; DWORD key; DWORD key2; DWORD slot; DWORD phys; };
+// phys = the slot's (dynamic) stream physical address (fixed once the entry's memory exists); sphys / scnt = the
+// static stream of a detailed record (sphys 0 = none: FPS mode) and its packet count
+struct FastRec { DWORD fb; DWORD ver; DWORD key; DWORD key2; DWORD slot; DWORD phys; DWORD sphys; DWORD scnt; };
 
 // Verdict for the last frame, reused while the five raw dwords and the image cfg are unchanged. A zeroed record
 // is a valid "rejected" answer
@@ -440,8 +471,8 @@ struct GateRec {
     DWORD boxOff, boxOff1, boxYo;
 };
 
-// Everything the hook reads on a normal frame. The first 128 bytes (header 32, fast 48, gate 48) are one cache
-// line; HotLineCheck breaks the build if a field pushes the gate out of it
+// Everything the hook reads on a normal frame. The first 112 bytes (header 32, gate 48, fast[0] 32) are one cache
+// line; fast[1] is only read when fast[0] misses. HotLineCheck breaks the build if a field pushes them out of it
 struct HotState {
     volatile DWORD overlayOn;     // 1 = shown
     volatile DWORD boxVer;        // current image version, 0 = none yet
@@ -449,15 +480,20 @@ struct HotState {
     volatile DWORD listCnt[2];    // packets per stream, per image parity
     volatile DWORD imgCfg[2];     // per parity: corner (bits 0-1) | display mode << 2 the image was laid out for
     volatile DWORD seen;          // bit (slot >> 1): buffer drawn this tick (set by the hook, cleared by the Worker)
-    FastRec        fast[2];
     GateRec        gate;
+    FastRec        fast[2];
     FbEntry        entry[FB_ENTRIES];
     SlotTag        slot[SLOT_COUNT * 2];
     volatile DWORD slotPhys[SLOT_COUNT * 2];    // stream physical address, 0 = no memory
+    SlotTag        stat[SLOT_COUNT];            // static streams, index entry * 2 + parity: fb, key, key2, lay = image identity, ver = usable flag
+    volatile DWORD statPhys[SLOT_COUNT];        // their physical addresses, 0 = no memory
+    volatile DWORD imgLay[2];                   // per parity: identity of the image's static content (its g_detKey), 0 = none
+    volatile DWORD statCnt[2];                  // per parity: packets of the image's static stream
+    volatile DWORD seg[2][4 * DET_GROUPS];      // per parity, in packets: static start[3], static length[3], dynamic start[3], dynamic length[3]
 };
 
 __declspec(align(128)) static HotState g_hot = { OVERLAY_START_ON, 0, 0, { 0, 0 } };
-typedef char HotLineCheck[(8 * 4 + 2 * sizeof(FastRec) + sizeof(GateRec) <= 128) ? 1 : -1];
+typedef char HotLineCheck[(8 * 4 + sizeof(GateRec) + sizeof(FastRec) <= 128) ? 1 : -1];
 static volatile DWORD g_corner = BOX_CORNER;             // corner the user asked for (Worker only)
 #define g_overlayOn   (g_hot.overlayOn)
 #define g_boxVer      (g_hot.boxVer)
@@ -484,9 +520,10 @@ static DWORD *g_detStat[2] = { 0, 0 };     // g_detMask without the dynamic regi
 static WORD  *g_dPix = 0;                  // one pixel list per image (DET_MAX_WRITES each), indexed like the stream
 static PktLoc *g_dLoc = 0;                 // packet position of each list entry (tile << 10 | dword offset)
 
-// One region of a detailed image: box rectangle (x1 / y1 excluded), place in the stream, packets used, and a stamp
-// that changes whenever its content does
-struct DetRgn { DWORD x0, y0, x1, y1, off, cap, used, stamp; };
+// One region of a detailed image: box rectangle (x1 / y1 excluded), place in its stream (off, in packets), packets
+// written to it (cnt: used, or 0 when left out), packets its content needs (used), and a stamp that changes whenever
+// its content does
+struct DetRgn { DWORD x0, y0, x1, y1, off, cnt, used, stamp; };
 
 // Region tables and slot state live in the Worker's cached allocation (see DET_STATE_BYTES); set up in Worker()
 // before g_dCmdVa is published, and only used once a detailed mode exists
@@ -494,12 +531,17 @@ static DetRgn (*g_rgn)[DET_REGIONS] = 0;
 static DWORD  g_rgnN[2];                   // regions in each image (panel only, or with graphs)
 static DWORD  g_detLayId[2];               // changes on every full build of that image (never 0 once built)
 static DWORD  g_detStampCtr = 0;
-static DWORD  (*g_slotStamp)[DET_REGIONS] = 0;   // region stamps each detailed slot holds
-static DWORD  (*g_slotUsed)[DET_REGIONS] = 0;    // packets each region of a detailed slot held when its NOP padding was written
-static DWORD  (*g_lstStamp)[DET_REGIONS] = 0;    // region stamp each cached list was stored for (0 = none)
-static DWORD  (*g_lstYo)[DET_REGIONS] = 0;       // ... and its box row offset
-static DWORD  g_plotCap[2] = { GRAPH_PLOT_CAP_START, GRAPH_PLOT_CAP_START };   // packets reserved per graph plot, 0 = whole rectangle
-static volatile DWORD g_dCmdVa = 0;        // detailed streams
+static DWORD  (*g_slotStamp)[DET_REGIONS] = 0;   // region stamps each detailed dynamic slot holds
+static DWORD  (*g_slotUsed)[DET_REGIONS] = 0;    // stream offset + 1 each region of a detailed dynamic slot was written at (0 = none)
+static DWORD  (*g_lstStamp)[DET_REGIONS] = 0;    // unused (replay lists are not kept)
+static DWORD  (*g_lstYo)[DET_REGIONS] = 0;       // unused
+static DWORD  g_detStatN[2];               // static packets of each image (its static bands, packed)
+static DWORD  g_statBytes = 0;             // static stream bytes per entry, measured at start-up (DetMeasureStatic)
+static DWORD  g_statCap   = 0;             // ... and in packets
+static DWORD  g_dynBytes  = DET_DYN_BYTES; // dynamic stream bytes per entry and parity
+static volatile DWORD g_detReady = 0;      // 1 = the CPU side of the detailed mode exists (images, masks, tables)
+static volatile DWORD g_dEntVa[FB_ENTRIES];    // per front buffer entry: its detailed block (0 = not allocated)
+static DWORD  g_dEntBad = 0;               // entries whose allocation failed (retried when a detailed mode is chosen)
 static WORD  *g_tiledTab = 0;              // byte offset of each pixel of a 64x32 (2 tile) block, see InitTiledTab (BOX_DWORDS entries)
 static WORD  *g_invTab = 0;                // inverse for one tile: dword offset -> (y << 5) | x (1024 entries)
 
@@ -560,12 +602,13 @@ static __forceinline bool PeekOk(DWORD a) {
 // ======== Streams ========
 // Box position for an image cfg (corner | mode << 2). Horizontally whole tiles; vertically the top edge may fall
 // inside a tile row (720 and 1080 are not multiples of 32): boxYo = pixels down inside the first row, boxOff1 = the
-// next tile row (0 if boxYo is 0). Offsets are in bytes; the gate guarantees pitch == width
-static __forceinline void BoxPos(DWORD cfg, DWORD cols, DWORD hgt, DWORD &boxOff, DWORD &boxOff1, DWORD &boxYo) {
+// next tile row (0 if boxYo is 0). Offsets are in bytes. cols = tiles per memory row (pitch / 32, the stride),
+// vis = whole tiles of the visible width (width / 32, rounded down; less than cols when the rows are padded)
+static __forceinline void BoxPos(DWORD cfg, DWORD cols, DWORD vis, DWORD hgt, DWORD &boxOff, DWORD &boxOff1, DWORD &boxYo) {
     DWORD corner = cfg & 3;
     DWORD bw   = (cfg >> 2) ? DET_TILES_W : 2;           // width in tiles
     DWORD bh   = (cfg >> 2) ? DET_H : 32;                // height in pixels
-    DWORD col  = (corner & 1) ? (cols - bw - BOX_MARGIN_TILES) : BOX_MARGIN_TILES;
+    DWORD col  = (corner & 1) ? (vis - bw - BOX_MARGIN_TILES) : BOX_MARGIN_TILES;
     DWORD y0 = (corner & 2) ? (hgt - bh - 32 * BOX_MARGIN_TILES) : (32 * BOX_MARGIN_TILES); DWORD tr0 = y0 >> 5;
     boxYo   = y0 & 31;
     boxOff  = (tr0 * cols + col) << 12;                  // 4096 bytes per tile
@@ -583,6 +626,13 @@ static __forceinline void RecordFrame(DWORD now) {
 static bool SlotValid(DWORD slot, DWORD fb, DWORD ver, DWORD key, DWORD key2) {
     const SlotTag &t = g_hot.slot[slot];
     return t.fb == fb && t.key == key && t.key2 == key2 && t.ver == ver;
+}
+
+// Static stream s (entry * 2 + parity) holds this buffer, position and image layout (lay = the image's g_detKey). Its
+// ver is only a "usable" flag (0 while the stream is being rewritten)
+static bool StatValid(DWORD s, DWORD fb, DWORD key, DWORD key2, DWORD lay) {
+    const SlotTag &t = g_hot.stat[s];
+    return t.ver != 0 && t.fb == fb && t.key == key && t.key2 == key2 && t.lay == lay;
 }
 
 static __forceinline void CommitSlot(SlotTag &t, bool hdrOk, DWORD fb, DWORD key, DWORD key2, DWORD lay, DWORD ver) {
@@ -686,67 +736,91 @@ static DWORD WalkRegion(volatile DWORD *cb, const BYTE *img, const DWORD *pal, c
     return n;
 }
 
-// FillSlot for the detailed box; tpr = tiles per memory row. A slot already holding this layout for this buffer gets
-// only the regions whose stamp changed, otherwise all of them. Unused capacity of a region is covered by SHORT NOP
-// packets (DET_NOP_MAX: one long NOP froze the console); they depend only on the region's packet count, so they are
-// rewritten only when that count changed. record = more slots will be filled from this image, so keep each walked
-// region's list for them. Only the Worker fills streams, so lists are never read while rewritten
-static void FillDetailSlot(DWORD slot, DWORD fb, DWORD ver, DWORD off0, DWORD off1, DWORD yo, DWORD endian, DWORD tpr, bool record) {
+// Physical address of each tile of the box (tpr = tiles per memory row), starting at the box's first tile
+static void TileBases(DWORD *tbase, DWORD fb, DWORD off0, DWORD yo, DWORD tpr) {
+    DWORD p0 = PhysOf(fb + off0); DWORD rows = DET_TILES_H + (yo ? 1 : 0);
+    for (DWORD r = 0; r < rows; r++)
+        for (DWORD tx = 0; tx < DET_TILES_W; tx++) tbase[r * DET_TILES_W + tx] = p0 + (r * tpr + tx) * 4096;
+}
+
+// Waits until the GPU cannot still be executing an overlay stream the hook queued before this call (the hook must
+// already refuse to queue it): DRAIN_FRAMES more VdSwap calls, or DRAIN_MAX_MS
+static void DrainWait() {
+    DWORD f0 = g_frames;
+    for (DWORD ms = 0; ms < DRAIN_MAX_MS && (g_frames - f0) < DRAIN_FRAMES; ms += 10) DelayMs(10);
+}
+
+// FillSlot for the detailed box's DYNAMIC stream; tpr = tiles per memory row. A slot already holding this layout for
+// this buffer gets only the regions whose content or place in the stream changed, otherwise all of them. Regions are
+// packed back to back with no padding (the stream length is exact), so a region written earlier stays valid while its
+// offset and stamp are unchanged. Only the Worker fills streams
+static void FillDetailSlot(DWORD slot, DWORD fb, DWORD ver, DWORD off0, DWORD off1, DWORD yo, DWORD endian, DWORD tpr) {
     DWORD ds = slot - SLOT_COUNT; DWORD par = ver & 1;
-    volatile DWORD *cb = (volatile DWORD *)(g_dCmdVa + ds * DSLOT_BYTES);
+    volatile DWORD *cb = (volatile DWORD *)(g_dEntVa[ds >> 1] + 2 * g_statBytes + par * g_dynBytes);
     const BYTE *img = g_detImgs + par * DET_IMG_DWORDS; const DWORD *pal = g_detPal[par]; DWORD lay = g_detLayId[par];
     DWORD key = off0 | (yo << 2) | endian; DWORD key2 = off1 | tpr; SlotTag &t = g_hot.slot[slot];
-    DWORD *have = g_slotStamp[ds]; DWORD *padN = g_slotUsed[ds];
+    DWORD *have = g_slotStamp[ds]; DWORD *haveOff = g_slotUsed[ds];
     bool hdrOk = (t.fb == fb && t.key == key && t.key2 == key2 && t.lay == lay);
     t.ver = 0;                                      // data is about to change
     if (hdrOk) {
         DIAG_ADD(D_FILL_DATA);
     } else {
         DIAG_ADD(D_FILL_FULL); t.fb = 0;
-        for (DWORD r = 0; r < DET_REGIONS; r++) { have[r] = 0; padN[r] = 0xFFFFFFFF; }   // content and padding unknown
+        for (DWORD r = 0; r < DET_REGIONS; r++) { have[r] = 0; haveOff[r] = 0; }   // content unknown
     }
-    DWORD p0 = PhysOf(fb + off0); DWORD rows = DET_TILES_H + (yo ? 1 : 0);
-    DWORD tbase[(DET_TILES_H + 1) * DET_TILES_W];   // physical address of each tile of the box
-    for (DWORD r = 0; r < rows; r++)
-        for (DWORD tx = 0; tx < DET_TILES_W; tx++) tbase[r * DET_TILES_W + tx] = p0 + (r * tpr + tx) * 4096;
-    for (DWORD r = 0; r < g_rgnN[par]; r++) {
+    DWORD tbase[(DET_TILES_H + 1) * DET_TILES_W]; TileBases(tbase, fb, off0, yo, tpr);
+    for (DWORD r = DET_STATIC_RGNS; r < g_rgnN[par]; r++) {
         const DetRgn &g = g_rgn[par][r];
-        if (have[r] == g.stamp) continue;           // the slot already holds this content
-        volatile DWORD *q = cb + g.off * 3; WORD *pix = g_dPix + par * DET_MAX_WRITES + g.off;
-        PktLoc *loc = g_dLoc + par * DET_MAX_WRITES + g.off; DWORD n;
-        if (g_lstStamp[par][r] == g.stamp && g_lstYo[par][r] == yo) {
-            DIAG_ADD(D_FILL_LIST); n = g.used;
-            for (DWORD w = 0; w < n; w++) {
-                DWORD l = loc[w];
-                q[w * 3 + 0] = 0xC0013D00;          // MEM_WRITE, one data dword
-                q[w * 3 + 1] = (tbase[l >> 10] + ((l & 1023) << 2)) | endian; q[w * 3 + 2] = pal[img[pix[w]]];
-            }
-        } else {
-            const DWORD *mask = (r >= DET_STATIC_RGNS) ? g_detMask[par] : g_detStat[par];
-            n = WalkRegion(q, img, pal, mask, g, yo, endian, tbase, record ? pix : 0, record ? loc : 0);
-            if (record) { g_lstStamp[par][r] = g.stamp; g_lstYo[par][r] = yo; }
-        }
-        if (n < g.cap && padN[r] != n) {            // short NOP packets over the rest of the region (like the ring's own)
-            DWORD left = (g.cap - n) * 3, p = n * 3;
-            while (left) {
-                DWORD c = (left > DET_NOP_MAX) ? DET_NOP_MAX : left;    // left is a multiple of 3, so c >= 3
-                q[p] = 0xC0001000 | ((c - 2) << 16); p += c; left -= c;
-            }
-        }
-        padN[r] = n;
-        DIAG_SET(D_FILL_PKTS, g_diag[D_FILL_PKTS] + n); have[r] = g.stamp;
+        if (!g.cnt) { have[r] = 0; haveOff[r] = 0; continue; }          // left out of this image
+        if (have[r] == g.stamp && haveOff[r] == g.off + 1) continue;    // the slot already holds this content here
+        DWORD n = WalkRegion(cb + g.off * 3, img, pal, g_detMask[par], g, yo, endian, tbase, 0, 0);
+        DIAG_SET(D_FILL_PKTS, g_diag[D_FILL_PKTS] + n); have[r] = g.stamp; haveOff[r] = g.off + 1;
     }
     CommitSlot(t, hdrOk, fb, key, key2, lay, ver);
+}
+
+// The static stream of entry e, built from image ver's static bands (the other parity's are identical while it holds
+// the same layout). live = the hook may still have frames queued that use the old content: the stream is marked
+// unusable first, then DrainWait() lets the GPU finish them before it is overwritten
+static void FillDetailStatic(DWORD e, DWORD fb, DWORD ver, DWORD off0, DWORD off1, DWORD yo, DWORD endian, DWORD tpr, bool live) {
+    DWORD par = ver & 1; volatile DWORD *cb = (volatile DWORD *)(g_dEntVa[e] + par * g_statBytes);
+    const BYTE *img = g_detImgs + par * DET_IMG_DWORDS; const DWORD *pal = g_detPal[par];
+    DWORD key = off0 | (yo << 2) | endian; DWORD key2 = off1 | tpr; SlotTag &t = g_hot.stat[e * 2 + par];
+    t.ver = 0; __sync();                            // unusable: the hook skips the overlay until this is committed
+    if (live) { DrainWait(); DIAG_ADD(D_STAT_WAIT); }
+    DWORD tbase[(DET_TILES_H + 1) * DET_TILES_W]; TileBases(tbase, fb, off0, yo, tpr);
+    for (DWORD b = 0; b < DET_STATIC_RGNS; b++) {
+        const DetRgn &g = g_rgn[par][b];
+        if (g.cnt) WalkRegion(cb + g.off * 3, img, pal, g_detStat[par], g, yo, endian, tbase, 0, 0);
+    }
+    DIAG_ADD(D_STAT_FILL);
+    CommitSlot(t, false, fb, key, key2, g_hot.imgLay[par], 1);
 }
 
 static __forceinline DWORD SlotIndex(DWORD mode, DWORD e, DWORD ver) {
     return ((mode ? 1 : 0) * FB_ENTRIES + e) * 2 + (ver & 1);
 }
 
-static __forceinline void FillStream(DWORD mode, DWORD slot, DWORD fb, DWORD ver, DWORD off, DWORD off1, DWORD yo,
-                                     DWORD endian, DWORD cols, bool record) {
-    if (mode) FillDetailSlot(slot, fb, ver, off, off1, yo, endian, cols, record);
-    else      FillSlot(slot, fb, ver, off, off1, yo, endian);
+static PVOID PhysAlloc(DWORD bytes, DWORD protect);     // defined with the Worker
+
+// The detailed block of front buffer entry e, allocated on first need (Worker only):
+// [static 0][static 1][dynamic 0][dynamic 1]
+static bool EnsureDetMem(DWORD e) {
+    if (g_dEntVa[e]) return true;
+    if (g_dEntBad & (1u << e)) return false;
+    DWORD bytes = 2 * g_statBytes + 2 * g_dynBytes;
+    PVOID p = PhysAlloc(bytes, PAGE_READWRITE | PAGE_WRITECOMBINE); DWORD va = (DWORD)p; DWORD ph = p ? PhysOf(va) : 0;
+    if (!ph) {
+        if (p) XPhysicalFree(p);
+        g_dEntBad |= 1u << e; return false;
+    }
+    g_hot.statPhys[e * 2 + 0] = ph;
+    g_hot.statPhys[e * 2 + 1] = ph + g_statBytes;
+    g_hot.slotPhys[SLOT_COUNT + e * 2 + 0] = ph + 2 * g_statBytes;
+    g_hot.slotPhys[SLOT_COUNT + e * 2 + 1] = ph + 2 * g_statBytes + g_dynBytes;
+    __sync();
+    g_dEntVa[e] = va; DIAG_SET(D_MEM_CMD, g_diag[D_MEM_CMD] + bytes); DIAG_ADD(D_DET_ENTS);
+    return true;
 }
 
 // Hook side, slow path (both fast records missed): finds or assigns this buffer's entry. Returns the fast record
@@ -770,7 +844,9 @@ static const FastRec *StreamSlow(DWORD fb, DWORD ver, DWORD mode, DWORD key, DWO
         g_hot.entry[e].geom = geom;
     }
     DWORD slot = SlotIndex(mode, e, ver);
-    if (!SlotValid(slot, fb, ver, key, key2)) {
+    // A detailed frame needs both its dynamic stream and the entry's static stream (for this image's layout)
+    DWORD st = e * 2 + (ver & 1);
+    if (!SlotValid(slot, fb, ver, key, key2) || (mode && !StatValid(st, fb, key, key2, g_hot.imgLay[ver & 1]))) {
         g_missReq = 1; DIAG_ADD(D_STREAM_MISS);
         return 0;
     }
@@ -778,8 +854,10 @@ static const FastRec *StreamSlow(DWORD fb, DWORD ver, DWORD mode, DWORD key, DWO
     FastRec &f0 = g_hot.fast[0]; FastRec &f1 = g_hot.fast[1];
     if (f0.slot != slot) {
         f1.fb = f0.fb; f1.ver = f0.ver; f1.key = f0.key; f1.key2 = f0.key2; f1.slot = f0.slot; f1.phys = f0.phys;
+        f1.sphys = f0.sphys; f1.scnt = f0.scnt;
     }
     f0.fb = fb; f0.ver = ver; f0.key = key; f0.key2 = key2; f0.slot = slot; f0.phys = g_hot.slotPhys[slot];
+    f0.sphys = mode ? g_hot.statPhys[st] : 0; f0.scnt = mode ? g_hot.statCnt[ver & 1] : 0;
     return &f0;
 }
 
@@ -800,9 +878,10 @@ static void PrebuildStreams(DWORD ver, bool force) {
     if (!g_cmdVa || !ver || !g_listCnt[ver & 1]) return;
     if (!force && !g_overlayOn) return;
     DWORD cfg = g_hot.imgCfg[ver & 1]; DWORD mode = cfg >> 2;
-    if (mode && !g_dCmdVa) return;
+    if (mode && !g_detReady) return;
     DWORD active = g_activeMask;
     DWORD pending = 0;                      // slots to fill: pass 0 counts them, pass 1 fills
+    bool drained = false;                   // one DrainWait covers every entry rewritten in this call
     for (DWORD pass = 0; pass < 2; pass++) {
         for (DWORD e = 0; e < FB_ENTRIES; e++) {
             DWORD fb = g_hot.entry[e].fb;
@@ -812,14 +891,31 @@ static void PrebuildStreams(DWORD ver, bool force) {
                 if (pass) DIAG_ADD(D_PRE_SKIP);
                 continue;
             }
-            DWORD geom = g_hot.entry[e].geom; DWORD cols = (geom >> 12) & 0xFF;
-            if (!cols) continue;
+            DWORD geom = g_hot.entry[e].geom; DWORD cols = (geom >> 12) & 0xFF; DWORD vis = (geom >> 22) & 0xFF;
+            if (!cols || !vis) continue;
             DWORD hgt = geom & 0xFFF; DWORD endi = (geom >> 20) & 3; DWORD off, off1, yo;
-            BoxPos(cfg, cols, hgt, off, off1, yo);      // position for this image's corner and mode
+            BoxPos(cfg, cols, vis, hgt, off, off1, yo); // position for this image's corner and mode
             DWORD key = off | (yo << 2) | endi; DWORD slot = SlotIndex(mode, e, ver);
-            if (SlotValid(slot, fb, ver, key, off1 | (mode ? cols : 0))) continue;
+            DWORD key2 = off1 | (mode ? cols : 0);
+            bool dynOk  = SlotValid(slot, fb, ver, key, key2);
+            DWORD st    = e * 2 + (ver & 1);
+            bool statOk = !mode || StatValid(st, fb, key, key2, g_hot.imgLay[ver & 1]);
+            if (dynOk && statOk) continue;
             if (!pass) { pending++; continue; }
-            TMARK(tf); FillStream(mode, slot, fb, ver, off, off1, yo, endi, cols, false);
+            TMARK(tf);
+            if (mode) {
+                if (!EnsureDetMem(e)) continue;
+                if (!statOk) {
+                    // Each parity has its own static stream, so the next image's is built while the live one keeps
+                    // drawing. A used stream may still be queued on the GPU: drain once before rewriting it
+                    bool used = g_hot.stat[st].ver != 0;
+                    FillDetailStatic(e, fb, ver, off, off1, yo, endi, cols, used && !drained);
+                    if (used) drained = true;
+                }
+                if (!dynOk) FillDetailSlot(slot, fb, ver, off, off1, yo, endi, cols);
+            } else {
+                FillSlot(slot, fb, ver, off, off1, yo, endi);
+            }
             WSTAT(D_T_W_FILL, TNOW() - tf); DIAG_ADD(D_PREBUILT);
         }
     }
@@ -869,16 +965,18 @@ static DWORD HookVdSwap(PVOID a, PVOID b, PVOID c, PVOID d, PVOID e, PVOID f, PV
     if (gr.fb != fb || gr.d0 != d0 || gr.d1 != d1 || gr.d2 != d2 || gr.d3 != d3 || gr.cfg != cfg) {
         DIAG_ADD(D_GATE_MISS); DWORD pitch = ((d0 >> 22) & 0x1FF) * 32; DWORD fmt = d1 & 0x3F;
         DWORD wid = (d2 & 0x1FFF) + 1; DWORD hgt = ((d2 >> 13) & 0x1FFF) + 1;
-        // Frame check: tiled 32-bit supported format, pitch == width (multiple of 32), size within MODE_*
-        bool okNew = ((d0 >> 31) == 1 && (fmt == 6 || fmt == 50 || fmt == 7 || fmt == 54) && pitch == wid &&
-                      (wid & 31) == 0 && wid >= MODE_MIN_W && wid <= MODE_MAX_W &&
+        // Frame check: tiled 32-bit supported format, pitch at least the width (rows may be padded to whole tiles),
+        // size within MODE_*
+        bool okNew = ((d0 >> 31) == 1 && (fmt == 6 || fmt == 50 || fmt == 7 || fmt == 54) &&
+                      pitch >= wid && pitch <= MODE_MAX_W && wid >= MODE_MIN_W && wid <= MODE_MAX_W &&
                       hgt >= MODE_MIN_H && hgt <= MODE_MAX_H &&
                       fb >= 0xA0000000 && (fb & 0xFFF) == 0 && fb == (d1 & 0xFFFFF000));
-        DWORD cols = wid >> 5;                   // tiles across
+        DWORD cols = pitch >> 5;                 // tiles per memory row (the stride)
+        DWORD vis  = wid >> 5;                   // whole tiles of the visible width
         DWORD bo = 0, bo1 = 0, byo = 0;
-        if (okNew) BoxPos(cfg, cols, hgt, bo, bo1, byo);
+        if (okNew) BoxPos(cfg, cols, vis, hgt, bo, bo1, byo);
         gr.ok = okNew ? 1 : 0; gr.pf = okNew ? PixDescOf(fmt, d3) : 0;
-        gr.geom = hgt | (cols << 12) | (((d1 >> 6) & 3) << 20); gr.boxOff = bo; gr.boxOff1 = bo1;
+        gr.geom = hgt | (cols << 12) | (((d1 >> 6) & 3) << 20) | (vis << 22); gr.boxOff = bo; gr.boxOff1 = bo1;
         gr.boxYo   = byo;
         gr.fb = fb; gr.d0 = d0; gr.d1 = d1; gr.d2 = d2; gr.d3 = d3; gr.cfg = cfg;   // key last
 #if DIAG_ENABLED
@@ -951,9 +1049,20 @@ static DWORD HookVdSwap(PVOID a, PVOID b, PVOID c, PVOID d, PVOID e, PVOID f, PV
                     }
                     g_probeWant = 0; RegToMem(q, u, 0x1E7, g_probePhys + 12);
                 }
-                q[u++] = 0xC0013F00;                        // INDIRECT_BUFFER
-                q[u++] = sr->phys;
-                q[u++] = g_listCnt[ver & 1] * 3;            // length in dwords
+                // Segments alternate static / dynamic in scan order so the top rows reach the frame buffer before
+                // scanout does (see DET_GROUPS). Up to 6 IBs = 18 dwords; the ring block has room for them
+                if (sr->sphys) {                            // detailed: (static, dynamic) segments in scan order, top rows first
+                    const volatile DWORD *sg = g_hot.seg[ver & 1];
+                    for (DWORD gi = 0; gi < DET_GROUPS; gi++) {
+                        DWORD sl = sg[DET_GROUPS + gi], dl = sg[3 * DET_GROUPS + gi];
+                        if (sl) { q[u++] = 0xC0013F00; q[u++] = sr->sphys + sg[gi] * 12;                  q[u++] = sl * 3; }
+                        if (dl) { q[u++] = 0xC0013F00; q[u++] = sr->phys  + sg[2 * DET_GROUPS + gi] * 12; q[u++] = dl * 3; }
+                    }
+                } else {
+                    q[u++] = 0xC0013F00;                    // INDIRECT_BUFFER
+                    q[u++] = sr->phys;
+                    q[u++] = g_listCnt[ver & 1] * 3;        // length in dwords
+                }
                 if (sample) {
                     RegToMem(q, u, 0x1E7, g_probePhys + 0); RegToMem(q, u, 0x397, g_probePhys + 4);
                     RegToMem(q, u, 0x399, g_probePhys + 8);
@@ -1056,11 +1165,13 @@ static DWORD BuildImage(DWORD *img, DWORD *mask, DWORD fps, DWORD corner, DWORD 
 }
 
 // Publishes the image just built into the spare parity: records its metadata, prebuilds its streams, flips the
-// version. cnt = stream length in packets (detailed: including NOP padding), used = MEM_WRITE packets
-static void PublishImage(DWORD cnt, DWORD used, DWORD lay, DWORD cfg) {
+// version. cnt = (dynamic) stream length in packets, used = MEM_WRITE packets of the whole image, scnt = packets of
+// the static stream (detailed images; 0 = none) and slay = its identity (the image's g_detKey, 0 = none)
+static void PublishImage(DWORD cnt, DWORD used, DWORD lay, DWORD cfg, DWORD scnt, DWORD slay) {
     DWORD ver = g_boxVer; DWORD nxt = (ver + 1) & 1; g_listCnt[nxt] = cnt; g_listLay[nxt] = lay;
+    g_hot.statCnt[nxt] = scnt; g_hot.imgLay[nxt] = slay;
     g_hot.imgCfg[nxt] = cfg; g_imgFmt[nxt] = g_buildFmt; g_diag[D_RUNS] = used;
-    g_diag[D_STREAMLEN] = cnt * 3;
+    g_diag[D_STREAMLEN] = (cnt + scnt) * 3;
 #if DIAG_ENABLED
     {
         DWORD pm = (cfg >> 2) & 3;          // display mode of this image (FPS-only images pass the corner alone: mode 0)
@@ -1078,7 +1189,7 @@ static void BuildBoxImage(DWORD fps, DWORD corner) {
     g_buildFmt = g_pixFmt; DWORD nxt = (g_boxVer + 1) & 1; DWORD lay = 0; TMARK(tb);
     DWORD cnt = BuildImage(g_boxImgs[nxt], g_wMask[nxt], fps, corner, &lay); WSTAT(D_T_W_BUILD, TNOW() - tb);
     DIAG_ADD(D_IMG_FPS);
-    PublishImage(cnt, cnt, lay, corner);   // cfg = corner, mode 0
+    PublishImage(cnt, cnt, lay, corner, 0, 0);   // cfg = corner, mode 0, no static stream
 }
 
 // ======== Detailed image (modes 1 and 2) ========
@@ -1395,7 +1506,7 @@ static void RgnDone(Canvas &c, DetRgn &g, bool full) {
 }
 
 static void SetRgn(DetRgn &g, DWORD x0, DWORD y0, DWORD x1, DWORD y1) {
-    g.x0 = x0; g.y0 = y0; g.x1 = x1; g.y1 = y1; g.cap = (x1 - x0) * (y1 - y0);
+    g.x0 = x0; g.y0 = y0; g.x1 = x1; g.y1 = y1; g.cnt = 0;
 }
 
 // The number of panel row r, right aligned in its region
@@ -1428,11 +1539,16 @@ static void DetLayout(Canvas &c, DWORD corner, DWORD par, DWORD mode) {
         for (DWORD gi = 0; gi < 2; gi++) {
             DWORD by = ry0 + DET_RECT_H + GB_GAP + gi * (GB_H + GB_GAP);   // frame-time block, frame-rate block
             DWORD px = gx0 + GB_PAD; DWORD ly = by + GB_PAD; DWORD py = ly + DET_GLYPH_H + GB_TITLE_GAP;
-            DWORD ax = px + GB_PLOT_W + GB_LBL_GAP; DetRgn *g = rg + DET_PANEL_RGNS + gi * 3;
-            SetRgn(g[0], px + GB_PLOT_W - TEXT_W(6) - 1, ly - 1, px + GB_PLOT_W + 1, ly + DET_GLYPH_H + 1);
-            SetRgn(g[1], ax - 1, py - 1, ax + GB_LBL_W + 1, py + GB_PLOT_H + 1);
-            SetRgn(g[2], px, py, px + GB_PLOT_W, py + GB_PLOT_H); GraphStatic(c, gx0, by, gi ? "FPS" : "FTIME");
-            if (g_plotCap[gi] && g_plotCap[gi] < g[2].cap) g[2].cap = g_plotCap[gi];   // reserve only what the plot has needed
+            DWORD ax = px + GB_PLOT_W + GB_LBL_GAP;
+            SetRgn(rg[gi ? DET_RG_FPS_READ : DET_RG_FT_READ], px + GB_PLOT_W - TEXT_W(6) - 1, ly - 1, px + GB_PLOT_W + 1, ly + DET_GLYPH_H + 1);
+            SetRgn(rg[gi ? DET_RG_FPS_PLOT : DET_RG_FT_PLOT], px, py, px + GB_PLOT_W, py + GB_PLOT_H);
+            if (gi) {
+                SetRgn(rg[DET_RG_FPS_AXIS], ax - 1, py - 1, ax + GB_LBL_W + 1, py + GB_PLOT_H + 1);
+            } else {                                    // the frame-time axis never changes: static content, no region
+                DetRgn axis; SetRgn(axis, ax - 1, py - 1, ax + GB_LBL_W + 1, py + GB_PLOT_H + 1);
+                GraphAxis(c, axis, GRAPH_FT_TOP_MS * 10);
+            }
+            GraphStatic(c, gx0, by, gi ? "FPS" : "FTIME");
         }
         g_rgnN[par] = DET_REGIONS;
     }
@@ -1460,16 +1576,17 @@ static void BuildDetailImg(const DetailData &d, DWORD corner, DWORD par, DWORD m
     if (mode == 2) {
         for (DWORD gi = 0; gi < 2; gi++) {
             bool rate = (gi != 0); DWORD cur = rate ? d.v[DV_FPS] : g_gCurFt; DWORD top = GraphTop(rate);
-            DetRgn *g  = rg + DET_PANEL_RGNS + gi * 3;
+            DetRgn &rd = rg[rate ? DET_RG_FPS_READ : DET_RG_FT_READ]; DetRgn &pl = rg[rate ? DET_RG_FPS_PLOT : DET_RG_FT_PLOT];
             if (full || cur != g_shCur[par][gi]) {
-                RgnClear(c, g[0], g[0].x1 - g[0].x0 - 2, DET_GLYPH_H, full); GraphReadout(c, g[0], rate, cur);
-                RgnDone(c, g[0], full);
+                RgnClear(c, rd, rd.x1 - rd.x0 - 2, DET_GLYPH_H, full); GraphReadout(c, rd, rate, cur);
+                RgnDone(c, rd, full);
             }
-            if (full || top != g_shTop[par][gi]) {
-                RgnClear(c, g[1], GB_LBL_W, GB_PLOT_H, full); GraphAxis(c, g[1], top); RgnDone(c, g[1], full);
+            if (rate && (full || top != g_shTop[par][gi])) {      // only the frame-rate axis changes; the frame-time axis is static
+                DetRgn &ax = rg[DET_RG_FPS_AXIS];
+                RgnClear(c, ax, GB_LBL_W, GB_PLOT_H, full); GraphAxis(c, ax, top); RgnDone(c, ax, full);
             }
             if (full || g_gSeq != g_shSeq[par] || top != g_shTop[par][gi]) {
-                RgnClear(c, g[2], GB_IN_W, GB_IN_H, full); GraphPlot(c, g[2], rate, top); RgnDone(c, g[2], full);
+                RgnClear(c, pl, GB_IN_W, GB_IN_H, full); GraphPlot(c, pl, rate, top); RgnDone(c, pl, full);
             }
             g_shCur[par][gi] = cur; g_shTop[par][gi] = top;
         }
@@ -1491,45 +1608,50 @@ static void BuildDetailImg(const DetailData &d, DWORD corner, DWORD par, DWORD m
         for (DWORD b = 0; b < DET_STATIC_RGNS; b++) {           // static bands: what is left after the cut
             DetRgn &s = rg[b]; DWORD used = 0;
             for (DWORD i = b * 32 * DET_TILES_W; i < (b + 1) * 32 * DET_TILES_W; i++) used += PopCount32(st[i]);
-            s.used = used; s.cap = used;                        // static: no padding
+            s.used = used; s.cnt = used;                        // static: written as is
             s.stamp = ++g_detStampCtr;
         }
-        // Stream order = scan order: each band's static pixels, then the dynamic regions that start in that band,
-        // so the top rows are written first (the GPU runs this stream while the display is already scanning out)
+        // Static stream = the bands back to back. (Dynamic regions are placed by PackDynamic at every publish)
         DWORD off = 0;
         for (DWORD b = 0; b < DET_STATIC_RGNS; b++) {
-            rg[b].off = off; off += rg[b].cap;
-            for (DWORD r = DET_STATIC_RGNS; r < g_rgnN[par]; r++) {
-                DWORD rb = rg[r].y0 >> 5; if (rb >= DET_STATIC_RGNS) rb = DET_STATIC_RGNS - 1;
-                if (rb == b) { rg[r].off = off; off += rg[r].cap; }
-            }
+            if (b == 1 || b == 3) off = (off + DET_SEG_ALIGN - 1) & ~(DWORD)(DET_SEG_ALIGN - 1);   // groups 1 and 2 start aligned
+            rg[b].off = off; off += rg[b].cnt;
         }
+        g_detStatN[par] = off;
+        g_hot.seg[par][0] = rg[0].off; g_hot.seg[par][DET_GROUPS + 0] = rg[0].cnt;                      // group 0: band 0
+        g_hot.seg[par][1] = rg[1].off; g_hot.seg[par][DET_GROUPS + 1] = rg[1].cnt + rg[2].cnt;          // group 1: bands 1, 2
+        g_hot.seg[par][2] = rg[3].off; g_hot.seg[par][DET_GROUPS + 2] = off - rg[3].off;                // group 2: bands 3..end
     }
     g_detKey[par] = key; CopyData(g_detShown[par], d);
+}
+
+// Places the dynamic regions of image par in the dynamic stream, grouped in scan order (the regions that start in box
+// rows 0..31, then 32..95, then the rest; index order inside a group, so numbers before plots). Each group starts on
+// a DET_SEG_ALIGN boundary and its segment table entry is written for the hook. A region that would push the stream
+// past DETAIL_DYN_MAX is left out of this image (cnt 0). Returns the dynamic stream extent in packets
+static DWORD PackDynamic(DWORD par) {
+    DetRgn *rg = g_rgn[par]; DWORD n = 0;
+    for (DWORD gi = 0; gi < DET_GROUPS; gi++) {
+        n = (n + DET_SEG_ALIGN - 1) & ~(DWORD)(DET_SEG_ALIGN - 1); DWORD start = n;
+        for (DWORD r = DET_STATIC_RGNS; r < g_rgnN[par]; r++) {
+            DetRgn &g = rg[r];
+            if (DET_BAND_GROUP(g.y0 >> 5) != gi) continue;
+            if (n + g.used <= DETAIL_DYN_MAX) { g.off = n; g.cnt = g.used; n += g.used; }
+            else                              { g.off = 0; g.cnt = 0; DIAG_ADD(D_DYN_DROP); }
+        }
+        g_hot.seg[par][2 * DET_GROUPS + gi] = start; g_hot.seg[par][3 * DET_GROUPS + gi] = n - start;
+    }
+    return n;
 }
 
 static void BuildDetailImage(DWORD corner, DWORD mode) {
     g_buildFmt = g_pixFmt; DWORD nxt = (g_boxVer + 1) & 1; STAGE(7); TMARK(tb);
     BuildDetailImg(g_dd, corner, nxt, mode);
-    if (mode == 2) {
-        // A graph plot that needs more packets than it reserved: reserve 1.5x what it uses (at most the whole
-        // rectangle) and lay the image out again. Rare, and the plot is always drawn in full. A stream region is
-        // never written past its capacity, because nothing is published until every region fits
-        bool widen = false;
-        for (DWORD gi = 0; gi < 2; gi++) {
-            const DetRgn &pl = g_rgn[nxt][DET_PANEL_RGNS + gi * 3 + 2];
-            if (pl.used > pl.cap) {
-                DWORD want = pl.used + pl.used / 2, area = (pl.x1 - pl.x0) * (pl.y1 - pl.y0);
-                g_plotCap[gi] = (want >= area) ? 0 : want; widen = true;
-            }
-        }
-        if (widen) { g_detKey[nxt] = 0; BuildDetailImg(g_dd, corner, nxt, mode); }   // 0 = never built: full layout
-    }
-    DWORD cnt = 0, used = 0;
-    for (DWORD r = 0; r < g_rgnN[nxt]; r++) { cnt += g_rgn[nxt][r].cap; used += g_rgn[nxt][r].used; }
+    DWORD dyn = PackDynamic(nxt); DWORD stat = g_detStatN[nxt];
     WSTAT(D_T_W_BUILD, TNOW() - tb); CopyData(g_ddBuilt, g_dd); g_gDirty = false;
-    if (cnt > DET_MAX_WRITES) return;      // would overflow the stream slots: never publish it
-    PublishImage(cnt, used, 0, corner | (mode << 2));
+    DIAG_SET(D_DET_STATIC, stat); DIAG_MAX(D_DYN_PEAK, dyn);
+    if (stat > g_statCap) { DIAG_ADD(D_STAT_OVER); return; }   // would overflow the static stream: never publish it
+    PublishImage(dyn, stat + dyn, 0, corner | (mode << 2), stat, g_detKey[nxt]);
 }
 
 static bool DetailChanged() {
@@ -1730,6 +1852,15 @@ static void BuildCurrent(DWORD fps, DWORD corner) {
     else        BuildBoxImage(fps, corner);
 }
 
+// Counts the static packets of the largest detailed layout (the same for every corner and pixel format) by building it
+// once into image 0, which is then forgotten (g_detKey 0 = full rebuild). Start-up only, before any stream exists
+static DWORD DetMeasureStatic() {
+    DetailData z; for (DWORD i = 0; i < DET_ROWS; i++) z.v[i] = 0;
+    g_buildFmt = g_pixFmt; BuildDetailImg(z, 0, 0, (DISPLAY_MODES >= 3) ? 2 : 1);
+    DWORD n = g_detStatN[0]; g_detKey[0] = 0; g_detPalN[0] = 0;
+    return n;
+}
+
 // ======== Worker ========
 // Patches the first 4 instructions of VdSwap, only if they match the dumped kernel
 static void InstallHook() {
@@ -1800,7 +1931,8 @@ static void PollToggle() {
     g_cornerWasHeld = cornerHeld;
     if (modeHeld && !g_modeWasHeld) {
         DWORD next = (g_mode + 1) % DISPLAY_MODES;
-        if (next >= 1 && !g_dCmdVa) next = 0;            // no detailed memory
+        if (next >= 1 && !g_detReady) next = 0;          // no detailed memory
+        if (next >= 1) g_dEntBad = 0;                    // allocations that failed earlier are tried again
         if (next >= 1 && g_mode == 0) {                  // leaving FPS only: fresh stats and graphs
             g_ftIdx = 0; g_fpsIdx = 0; g_fhN = 0; GraphReset(0);
             g_probeArm = 1;                              // GPU counters get set up now, not before
@@ -1824,7 +1956,7 @@ static DWORD WINAPI Worker(LPVOID) {
     g_diag[D_DET_MEM] = 2;          // until everything for the detailed mode is allocated
     // Cached CPU work memory for all modes, allocated up front (read a lot, so not write combined)
     PVOID wk = PhysAlloc(FPS_WORK_BYTES + DET_WORK_BYTES, PAGE_READWRITE);
-    DWORD detBytes = wk ? DETAIL_MEM_BYTES : 0;
+    bool haveDet = (wk != 0);       // the detailed part of the CPU work memory exists
     DIAG_SET(D_MEM_WORK, wk ? (FPS_WORK_BYTES + DET_WORK_BYTES) : FPS_WORK_BYTES);
     if (!wk) wk = PhysAlloc(FPS_WORK_BYTES, PAGE_READWRITE);
     if (!wk) return 0;                                  // the plugin stays idle
@@ -1836,23 +1968,30 @@ static DWORD WINAPI Worker(LPVOID) {
     g_invTab   = (WORD *)wb; wb += 1024 * 2;            // wb now points at the detailed part
     for (DWORD i = 0; i < 2 * BOX_DWORDS; i++) g_boxImgs[0][i] = 0;
     for (DWORD i = 0; i < 128; i++) g_wMask[0][i] = 0;
+    InitTiledTab(); InitGlyphTab();     // pixel tables: before the first image build (DetMeasureStatic uses them)
     // MEMORY LIMIT (found by bisecting stub builds in one game): with more than about 1.5 MB of plugin physical memory
     // the console froze when the quick menu opened or on return to the dashboard, even with the overlay hidden and no
     // hook. A single 1.49 MB write-combined block froze it (the same total split per slot did not), and so did ~1.9 MB
-    // in all. Fix: detailed images as 8-bit palette indexes (DET_IMGS_BYTES) and DETAIL_OUTLINE_MAX 17000 (was 19500),
-    // ~1.46 MB in total, still one write-combined block. FB_ENTRIES stays 3 (2 flickers). Raising any of these can bring
-    // the freeze back; allocating each detailed slot as its own block is the next lever.
-    // One write-combined GPU allocation: FPS streams, then detailed streams and probe words
-    PVOID cb = PhysAlloc(SLOT_COUNT * SLOT_BYTES + detBytes, PAGE_READWRITE | PAGE_WRITECOMBINE);
-    if (!cb && detBytes) { detBytes = 0; cb = PhysAlloc(SLOT_COUNT * SLOT_BYTES, PAGE_READWRITE | PAGE_WRITECOMBINE); }
-    if (cb) DIAG_SET(D_MEM_CMD, SLOT_COUNT * SLOT_BYTES + detBytes);
+    // in all. Fixes so far: detailed images as 8-bit palette indexes (DET_IMGS_BYTES) and, now, detailed streams that
+    // are (a) per front buffer, allocated only when a detailed mode first needs them (EnsureDetMem), (b) one static
+    // stream per buffer shared by both parities + two packed dynamic streams (DETAIL_DYN_MAX). Raising DETAIL_DYN_MAX
+    // or FB_ENTRIES raises the total again. FB_ENTRIES stays 3 (2 flickers)
+    // One small write-combined GPU block: FPS streams, then the probe words
+    PVOID cb = PhysAlloc(SLOT_COUNT * SLOT_BYTES + PROBE_BYTES, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (cb) DIAG_SET(D_MEM_CMD, SLOT_COUNT * SLOT_BYTES + PROBE_BYTES);
     DWORD va = (DWORD)cb;
     if (cb && PhysOf(va)) {
         g_cmdVa = va; g_cmdPhys = PhysOf(va);
         for (DWORD s = 0; s < SLOT_COUNT; s++) g_hot.slotPhys[s] = g_cmdPhys + s * SLOT_BYTES;
-        if (detBytes) {
-            DWORD dva = va + SLOT_COUNT * SLOT_BYTES, dph = g_cmdPhys + SLOT_COUNT * SLOT_BYTES;
-            for (DWORD s = 0; s < DET_SLOT_COUNT; s++) g_hot.slotPhys[SLOT_COUNT + s] = dph + s * DSLOT_BYTES;
+        // GPU probe words at the end of this block (the CP clock is sampled in every mode with DIAG_ENABLED)
+        g_probeVa = (volatile DWORD *)(va + SLOT_COUNT * SLOT_BYTES);
+        for (DWORD i = 0; i < 8; i++) g_probeVa[i] = 0xDEADBEEF;   // sentinel: never written by the GPU
+        __sync();
+#if DIAG_ENABLED
+        g_probeArm  = 1;                                // FPS-only mode samples the CP clock too (ReadGpuIb)
+#endif
+        g_probePhys = g_cmdPhys + SLOT_COUNT * SLOT_BYTES;
+        if (haveDet) {
             g_detImgs = (BYTE *)wb; g_dPix = (WORD *)(wb + DET_IMGS_BYTES);
             g_detMask[0] = (DWORD *)(wb + DET_IMGS_BYTES + DET_PIXLIST_BYTES);
             g_detMask[1] = g_detMask[0] + DET_MASK_DWORDS; g_detLit[0] = g_detMask[1] + DET_MASK_DWORDS;
@@ -1867,23 +2006,16 @@ static DWORD WINAPI Worker(LPVOID) {
             g_lstStamp  = (DWORD (*)[DET_REGIONS])sp;  sp += DET_LSTTAB_BYTES;
             g_lstYo     = (DWORD (*)[DET_REGIONS])sp;  sp += DET_LSTTAB_BYTES;
             g_detPal[0] = (DWORD *)sp; g_detPal[1] = g_detPal[0] + 256;
-            g_probeVa = (volatile DWORD *)(dva + DET_SLOT_COUNT * DSLOT_BYTES);
-            for (DWORD i = 0; i < 8; i++) g_probeVa[i] = 0xDEADBEEF;   // sentinel: never written by the GPU
+            g_statCap   = DetMeasureStatic() + DET_STATIC_SLACK;       // the real static packet count of the largest layout
+            g_statBytes = ((g_statCap * 3 * 4) + 127) & ~127;
             __sync();
-#if DIAG_ENABLED
-            g_probeArm  = 1;                            // FPS-only mode samples the CP clock too (ReadGpuIb)
-#endif
-            g_probePhys = dph + DET_SLOT_COUNT * DSLOT_BYTES;
-            g_dCmdVa    = dva;                          // last: PrebuildStreams and PollToggle test it
-            __sync();
+            g_detReady  = 1;                            // last: PrebuildStreams and PollToggle test it
             g_diag[D_DET_MEM] = 1;
-        } else {
-            __sync();
         }
+        __sync();
         g_diag[D_CMDVA] = va; g_diag[D_CMDPHYS] = g_cmdPhys; g_diag[D_STATE] = 2;
     }
-    InitTiledTab();                 // before the first image build
-    InitGlyphTab(); InstallHook();
+    InstallHook();
     // FPS from the timebase (49.875 MHz) over 0.5 s windows, polling the pads in between
     ULONGLONG t0 = __mftb(); DWORD f0 = g_frames;
     DWORD     imgFps    = 0xFFFFFFFF;       // number the current image stands for, 0xFFFFFFFF = none yet
