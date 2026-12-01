@@ -5,8 +5,9 @@ DashLaunch plugin for Xbox 360 that draws an FPS counter on top of any game as w
 _Here are examples of the overlay running on Forza Horizon (top left of screen):_
 
 ![FPS overlay](images/FPSOVERLAYMODE0.png)
-![Detailed overlay](images/FPSOVERLAYMODE1.png)
+![FTLine overlay](images/FPSOVERLAYMODE1.png)
 ![Graphs overlay](images/FPSOVERLAYMODE2.png)
+![Sensors overlay](images/FPSOVERLAYMODE3.png)
 
 ## Setup
 
