@@ -75,6 +75,42 @@ How the numbers are measured:
 
 Nothing is sampled that the visible mode doesn't show: modes 0 and 1 read no sensors and keep no statistics, mode 2 computes frame statistics and graphs only, and the sensors (GPU, CPU, RAM, SMC) are read only in mode 3, and only while the overlay is visible. This saves console resources.
 
+## Performance
+
+The overlay is drawn by the GPU, so its cost is almost entirely GPU time spent executing the overlay's `MEM_WRITE` packets. The cost follows the packet count: the GPU command processor spends about 100 ns per packet, and the measured frame-time cost is about 0.11 to 0.15 ms per 1000 packets.
+
+Reference benchmark in a GPU-heavy title: one fixed scene, 40 seconds per run, one run per mode, and an OFF run (overlay hidden) as the baseline. Be sure to note the cost of the overlay itself when trying to track performance of a title.
+
+| Stats | OFF | 0 - FPS | 1 - FT line | 2 - Stats + graphs | 3 - Sensors |
+|---|---|---|---|---|---|
+| Average Framerate | 47.54 fps | 47.31 fps | 47.25 fps | 45.70 fps | 46.05 fps |
+| Average Frametime | 21.037 ms | 21.137 ms | 21.165 ms | 21.880 ms | 21.716 ms |
+| **Cost per frame** | | **+0.100 ms** (+0.48%) | **+0.128 ms** (+0.61%) | **+0.844 ms** (+4.01%) | **+0.679 ms** (+3.23%) |
+| Run-to-run noise | | ±0.075 ms | ±0.070 ms | ±0.038 ms | ±0.072 ms |
+| MEM_WRITE packets per frame | | 768 | 832 | 7,346 | 5,856 |
+| GPU command processor time | | 74 µs | 77 µs | 740 µs | 601 µs |
+
+- **Modes 0 and 1:** the cost is about 0.1 ms per frame (roughly 0.5%), only just above the noise of the measurement. It is a few hundred packets per frame.
+- **Modes 2 and 3:** these draw many more pixels, so they cost a measurable 0.7 to 0.85 ms per frame. Stats + graphs cost 1.24x the sensor panel for 1.25x the packets, so the cost tracks the packet count. Only writing fewer pixels helps (a text-only or stippled background, shorter plots).
+- **Frame pacing:** unaffected. In every mode all frames landed between 18 and 25 ms, with a frame-interval standard deviation of about 0.6 ms and a worst frame of 23.7 ms.
+- **The game's CPU threads:** the hook adds about 6 µs per frame in total in mode 0 and about 9 µs in modes 2 and 3 (roughly 2.6 to 3.7 µs before the real `VdSwap` and 3.6 to 5.7 µs after it), which is about 0.03 to 0.04% of a frame. On a normal frame it only rewrites a few ring dwords.
+- **The Worker thread:** it runs on its own hardware thread and uses at most about 0.7 ms of thread time per second (stats + graphs; sensors 0.5, FT line 0.3, FPS 0.3), of which about 0.23 ms is the controller poll. Rebuilding a stream takes about 17 µs (mode 0), 28 µs (mode 1), 84 µs (mode 3) or 147 µs (mode 2).
+
+## Memory
+
+Memory is allocated after `START_DELAY_MS`, and most of the GPU memory only when a mode first draws into a front buffer:
+
+| Memory | Size | What it holds |
+|---|---|---|
+| Write-combined GPU command memory, probe | 128 bytes | The GPU probe words, allocated at start-up |
+| Write-combined GPU command memory, FPS | 27,648 bytes per front buffer | The mode 0 command streams (2 parities), allocated the first time mode 0 draws into a buffer |
+| Write-combined GPU command memory, detailed | 235,008 bytes per front buffer | The mode 1, 2 and 3 command streams: 2 static (51,456 bytes each) and 2 dynamic (66,048 bytes each), allocated the first time a detailed mode draws into a buffer |
+| Cached CPU work memory | 108,512 bytes (about 106 KB) | The overlay images, write masks and worker tables |
+
+The plugin remembers up to 3 front buffers, which is what a triple-buffered game uses. In mode 0 only that is about 190 KB in total. With a detailed mode used in all three buffers, it is just under 1 MB (about 770 KB of GPU memory plus the CPU work memory), leaving support for other demanding plugins.
+
+If the detailed memory cannot be allocated, the plugin falls back to FPS mode only. If no memory can be allocated at all, it stays idle.
+
 ## Settings
 
 All settings are `#define`s at the top of `XenonFPS.cpp`. Change them and rebuild.
@@ -129,42 +165,6 @@ All settings are `#define`s at the top of `XenonFPS.cpp`. Change them and rebuil
 | `FREEZE_WAIT_FRAMES` / `FREEZE_WAIT_MS` / `FREEZE_FILL_TOL` / `FREEZE_MIN_PIX` / `FREEZE_MIN_INK` | see source | Detection timing and thresholds |
 
 The overlay is solid colors only: the GPU can overwrite pixels but cannot blend with what the game drew, so there is no real transparency.
-
-## Performance
-
-The overlay is drawn by the GPU, so its cost is almost entirely GPU time spent executing the overlay's `MEM_WRITE` packets. The cost follows the packet count: the GPU command processor spends about 100 ns per packet, and the measured frame-time cost is about 0.11 to 0.15 ms per 1000 packets.
-
-Reference benchmark in a GPU-heavy title: one fixed scene, 40 seconds per run, one run per mode, and an OFF run (overlay hidden) as the baseline. Be sure to note the cost of the overlay itself when trying to track performance of a title.
-
-| Stats | OFF | 0 - FPS | 1 - FT line | 2 - Stats + graphs | 3 - Sensors |
-|---|---|---|---|---|---|
-| Average Framerate | 47.54 fps | 47.31 fps | 47.25 fps | 45.70 fps | 46.05 fps |
-| Average Frametime | 21.037 ms | 21.137 ms | 21.165 ms | 21.880 ms | 21.716 ms |
-| **Cost per frame** | | **+0.100 ms** (+0.48%) | **+0.128 ms** (+0.61%) | **+0.844 ms** (+4.01%) | **+0.679 ms** (+3.23%) |
-| Run-to-run noise | | ±0.075 ms | ±0.070 ms | ±0.038 ms | ±0.072 ms |
-| MEM_WRITE packets per frame | | 768 | 832 | 7,346 | 5,856 |
-| GPU command processor time | | 74 µs | 77 µs | 740 µs | 601 µs |
-
-- **Modes 0 and 1:** the cost is about 0.1 ms per frame (roughly 0.5%), only just above the noise of the measurement. It is a few hundred packets per frame.
-- **Modes 2 and 3:** these draw many more pixels, so they cost a measurable 0.7 to 0.85 ms per frame. Stats + graphs cost 1.24x the sensor panel for 1.25x the packets, so the cost tracks the packet count. Only writing fewer pixels helps (a text-only or stippled background, shorter plots).
-- **Frame pacing:** unaffected. In every mode all frames landed between 18 and 25 ms, with a frame-interval standard deviation of about 0.6 ms and a worst frame of 23.7 ms.
-- **The game's CPU threads:** the hook adds about 6 µs per frame in total in mode 0 and about 9 µs in modes 2 and 3 (roughly 2.6 to 3.7 µs before the real `VdSwap` and 3.6 to 5.7 µs after it), which is about 0.03 to 0.04% of a frame. On a normal frame it only rewrites a few ring dwords.
-- **The Worker thread:** it runs on its own hardware thread and uses at most about 0.7 ms of thread time per second (stats + graphs; sensors 0.5, FT line 0.3, FPS 0.3), of which about 0.23 ms is the controller poll. Rebuilding a stream takes about 17 µs (mode 0), 28 µs (mode 1), 84 µs (mode 3) or 147 µs (mode 2).
-
-## Memory
-
-Memory is allocated after `START_DELAY_MS`, and most of the GPU memory only when a mode first draws into a front buffer:
-
-| Memory | Size | What it holds |
-|---|---|---|
-| Write-combined GPU command memory, probe | 128 bytes | The GPU probe words, allocated at start-up |
-| Write-combined GPU command memory, FPS | 27,648 bytes per front buffer | The mode 0 command streams (2 parities), allocated the first time mode 0 draws into a buffer |
-| Write-combined GPU command memory, detailed | 235,008 bytes per front buffer | The mode 1, 2 and 3 command streams: 2 static (51,456 bytes each) and 2 dynamic (66,048 bytes each), allocated the first time a detailed mode draws into a buffer |
-| Cached CPU work memory | 108,512 bytes (about 106 KB) | The overlay images, write masks and worker tables |
-
-The plugin remembers up to 3 front buffers, which is what a triple-buffered game uses. In mode 0 only that is about 190 KB in total. With a detailed mode used in all three buffers, it is just under 1 MB (about 770 KB of GPU memory plus the CPU work memory), leaving support for other demanding plugins.
-
-If the detailed memory cannot be allocated, the plugin falls back to FPS mode only. If no memory can be allocated at all, it stays idle.
 
 ## How it works
 
