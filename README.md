@@ -186,7 +186,7 @@ If a game stops repainting a front buffer (a hang, or some loading screens), old
 > This edits the GPU command ring. A bad packet can crash the GPU or hang the console. The one-dword `MEM_WRITE` packets used here are known to work; multi-dword `MEM_WRITE` packets caused the console to crash.
 
 > [!WARNING]
-> Do not pad a detailed stream with one long NOP packet. A single long NOP (thousands of dwords) froze the console the moment the panel was switched on, so detailed streams contain no NOP packets at all. The only NOP is the one the hook writes over the rest of `VdSwap`'s ring block, which is at most 62 dwords, a size the command processor handles. Also do not merge the static and dynamic segments back into one stream each (see step 6 above).
+> Do not pad a detailed stream with one long NOP packet. A single long NOP (thousands of dwords) froze the console the moment the panel was switched on, so detailed streams contain no NOP packets at all. The only NOP is the one the hook writes over the rest of `VdSwap`'s ring block, which is at most 62 dwords, a size the command processor handles. Also do not merge the static and dynamic segments back into one stream each.
 
 ## Build
 
