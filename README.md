@@ -91,7 +91,7 @@ Reference benchmark in a GPU-heavy title: one fixed scene, 40 seconds per run, o
 | GPU command processor time | | 74 µs | 77 µs | 740 µs | 601 µs |
 
 - **Modes 0 and 1:** the cost is about 0.1 ms per frame (roughly 0.5%), only just above the noise of the measurement. It is a few hundred packets per frame.
-- **Modes 2 and 3:** these draw many more pixels, so they cost a measurable 0.7 to 0.85 ms per frame. Stats + graphs cost 1.24x the sensor panel for 1.25x the packets, so the cost tracks the packet count. Only writing fewer pixels helps (a text-only or stippled background, shorter plots).
+- **Modes 2 and 3:** these draw many more pixels, so they cost a measurable 0.7 to 0.85 ms per frame. Stats + graphs cost 1.24x the sensor panel for 1.25x the packets, so the cost tracks the packet count.
 - **Frame pacing:** unaffected. In every mode all frames landed between 18 and 25 ms, with a frame-interval standard deviation of about 0.6 ms and a worst frame of 23.7 ms.
 - **The game's CPU threads:** the hook adds about 6 µs per frame in total in mode 0 and about 9 µs in modes 2 and 3 (roughly 2.6 to 3.7 µs before the real `VdSwap` and 3.6 to 5.7 µs after it), which is about 0.03 to 0.04% of a frame. On a normal frame it only rewrites a few ring dwords.
 - **The Worker thread:** it runs on its own hardware thread and uses at most about 0.7 ms of thread time per second (stats + graphs; sensors 0.5, FT line 0.3, FPS 0.3), of which about 0.23 ms is the controller poll. Rebuilding a stream takes about 17 µs (mode 0), 28 µs (mode 1), 84 µs (mode 3) or 147 µs (mode 2).
