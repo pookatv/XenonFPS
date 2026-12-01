@@ -45,7 +45,7 @@ The buttons are `#define`s and can be changed (see Settings). Set `CONTROLLER_IN
 | Mode | Name | Shows |
 |---|---|---|
 | 0 | FPS | FPS counter only: a small box with the frame rate |
-| 1 | FT line | One line: `FPS: 47.3  21.1 ms`, the frame rate and the average frame time |
+| 1 | FT line | One line: `FPS: 47.3  21.1 ms`, the frame rate and the frame time |
 | 2 | Stats + graphs | FPS statistics (FPS, MIN, AVG, MAX, 1% Low) above the FTIME and FPS graphs |
 | 3 | Sensors | GPU, CPU and RAM sensor panel with the live frame rate |
 
@@ -72,7 +72,7 @@ How the numbers are measured:
 - **CPU usage** comes from the kernel's per-thread idle counters. The layout is validated once and if it does not match, the CPU rows stay at 0.
 - **Temperatures** come from the SMC and are read once every 10 seconds (`DETAIL_TEMP_EVERY`). UNVERIFIED: compare against a known-good tool before trusting them.
 
-Nothing is sampled that the visible mode does not show: modes 0 and 1 read no sensors and keep no statistics, mode 2 computes frame statistics and graphs only, and the sensors (GPU, CPU, RAM, SMC) are read only in mode 3, and only while the overlay is visible. This saves console resources.
+Nothing is sampled that the visible mode doesn't show: modes 0 and 1 read no sensors and keep no statistics, mode 2 computes frame statistics and graphs only, and the sensors (GPU, CPU, RAM, SMC) are read only in mode 3, and only while the overlay is visible. This saves console resources.
 
 ## Settings
 
@@ -161,11 +161,9 @@ Memory is allocated after `START_DELAY_MS`, and most of the GPU memory only when
 | Write-combined GPU command memory, detailed | 235,008 bytes per front buffer | The mode 1, 2 and 3 command streams: 2 static (51,456 bytes each) and 2 dynamic (66,048 bytes each), allocated the first time a detailed mode draws into a buffer |
 | Cached CPU work memory | 108,512 bytes (about 106 KB) | The overlay images, write masks and worker tables |
 
-The plugin remembers up to 3 front buffers, which is what a triple-buffered game uses. In mode 0 only that is about 190 KB in total. With a detailed mode used in all three buffers it is about 0.9 MB (about 770 KB of GPU memory plus the CPU work memory). That is well under the roughly 1.5 MB at which the console was seen to freeze, leaving support for other demanding plugins.
+The plugin remembers up to 3 front buffers, which is what a triple-buffered game uses. In mode 0 only that is about 190 KB in total. With a detailed mode used in all three buffers, it is just under 1 MB (about 770 KB of GPU memory plus the CPU work memory), leaving support for other demanding plugins.
 
 If the detailed memory cannot be allocated, the plugin falls back to FPS mode only. If no memory can be allocated at all, it stays idle.
-
-`DETAIL_DYN_MAX` was measured against a peak of 4,043 dynamic packets in the benchmark scene. It could come down to about 4,500 to save memory, but do not lower it on one scene alone: spikes, more digits and taller plots in a busy scene were not measured.
 
 ## How it works
 
