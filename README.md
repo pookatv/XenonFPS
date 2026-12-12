@@ -37,7 +37,7 @@ Press the buttons together on any of the four controllers. Each combo acts once 
 |---|---|
 | Right stick click + D-Pad Up | Show / hide the overlay |
 | Right stick click + D-Pad Left | Move the overlay to the next corner (top left, top right, bottom left, bottom right) |
-| Right stick click + D-Pad Right | Next display mode: 0 → 1 → 2 → 3 → 0 (see below) |
+| Right stick click + D-Pad Right | Next display mode: 0 -> 1 -> 2 -> 3 -> 0 (see below) |
 
 The buttons are `#define`s and can be changed (see Settings). Set `CONTROLLER_INPUT` to 0 and XInput is never called; the overlay then stays at its start-up corner in FPS mode (mode 0).
 
